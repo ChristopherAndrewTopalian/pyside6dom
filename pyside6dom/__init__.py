@@ -308,51 +308,167 @@ _responsive_registry = set()
 
 def _trigger_layout_update(elem=None):
     """Forces a math recalculation for percentages and absolute right/bottom positions."""
-    targets = [elem] if elem else _responsive_registry
+    targets = [elem] if elem else list(_responsive_registry)
     
     for e in targets:
-        if not e or not e.raw: continue
-        
-        parent_w = e.raw.parentWidget()
-        if not parent_w: continue 
-            
-        # NEW: The Phantom Scrollbar Fix!
-        # Jump up TWO levels to the actual QScrollArea widget. 
-        # This completely ignores temporary scrollbars when measuring!
-        if parent_w.parentWidget() and parent_w.parentWidget().objectName() == "qt_scrollarea_viewport":
-            parent_w = parent_w.parentWidget().parentWidget()
-            
-        pw = parent_w.width()
-        ph = parent_w.height()
-        
-        # Percentage Dimensions
-        w_val = str(getattr(e.style, 'width', ''))
-        if '%' in w_val:
-            pct = float(w_val.replace('%', '')) / 100.0
-            e.raw.setFixedWidth(int(pw * pct))
-            
-        h_val = str(getattr(e.style, 'height', ''))
-        if '%' in h_val:
-            pct = float(h_val.replace('%', '')) / 100.0
-            e.raw.setFixedHeight(int(ph * pct))
-            
-        # Absolute Right/Bottom Positioning
-        if getattr(e.style, 'position', '') == 'absolute':
-            e.raw.adjustSize() 
-            cw = e.raw.width()
-            ch = e.raw.height()
-            
-            x, y = e.raw.x(), e.raw.y()
-            
-            right_val = getattr(e.style, 'right', None)
-            if right_val is not None:
-                x = pw - cw - int(float(str(right_val).replace('px', '')))
-                
-            bottom_val = getattr(e.style, 'bottom', None)
-            if bottom_val is not None:
-                y = ph - ch - int(float(str(bottom_val).replace('px', '')))
-                
-            e.raw.move(x, y)
+        if not e or not e.raw:
+            _responsive_registry.discard(e)
+            continue
+
+        try:
+            parent_w = e.raw.parentWidget()
+            if not parent_w: continue
+
+            # NEW: The Phantom Scrollbar Fix!
+            # Jump up TWO levels to the actual QScrollArea widget. 
+            # This completely ignores temporary scrollbars when measuring!
+            if parent_w.parentWidget() and parent_w.parentWidget().objectName() == "qt_scrollarea_viewport":
+                parent_w = parent_w.parentWidget().parentWidget()
+
+            pw = parent_w.width()
+            ph = parent_w.height()
+
+            # Percentage Dimensions
+            w_val = str(getattr(e.style, 'width', ''))
+            if '%' in w_val:
+                pct = float(w_val.replace('%', '')) / 100.0
+                e.raw.setFixedWidth(int(pw * pct))
+
+            h_val = str(getattr(e.style, 'height', ''))
+            if '%' in h_val:
+                pct = float(h_val.replace('%', '')) / 100.0
+                e.raw.setFixedHeight(int(ph * pct))
+
+            # Absolute Right/Bottom Positioning
+            if getattr(e.style, 'position', '') == 'absolute':
+                e.raw.adjustSize()
+                cw = e.raw.width()
+                ch = e.raw.height()
+
+                x, y = e.raw.x(), e.raw.y()
+
+                right_val = getattr(e.style, 'right', None)
+                if right_val is not None:
+                    x = pw - cw - int(float(str(right_val).replace('px', '')))
+
+                bottom_val = getattr(e.style, 'bottom', None)
+                if bottom_val is not None:
+                    y = ph - ch - int(float(str(bottom_val).replace('px', '')))
+
+                e.raw.move(x, y)
+        except RuntimeError:
+            # Underlying C++ widget was deleted (e.g., its parent div was removed)
+            _responsive_registry.discard(e)
+
+####
+
+# ========================================== #
+#            SHARED CSS COMPILER
+# ========================================== #
+_CSS_TAG_MAP = (
+    ('body', 'QMainWindow, QWidget#central_widget'),
+    ('scroll_div', 'QScrollArea'),
+    ('row_div', 'QFrame'),
+    ('div', 'QFrame'),
+    ('button', 'QPushButton'),
+    ('input', 'QLineEdit'),
+    ('textarea', 'QPlainTextEdit'),
+    ('select', 'QComboBox'),
+    ('dropdown', 'QComboBox'),
+    ('checkbox', 'QCheckBox'),
+    ('slider', 'QSlider'),
+    ('text', 'QLabel[dom_tag="text"]'),
+    ('img', 'QLabel[dom_tag="img"]'),
+    ('h1', 'QLabel[dom_tag="h1"]'),
+    ('h2', 'QLabel[dom_tag="h2"]'),
+    ('h3', 'QLabel[dom_tag="h3"]'),
+    ('h4', 'QLabel[dom_tag="h4"]'),
+    ('h5', 'QLabel[dom_tag="h5"]'),
+    ('h6', 'QLabel[dom_tag="h6"]'),
+    ('p', 'QLabel[dom_tag="p"]'),
+    ('span', 'QLabel[dom_tag="span"]'),
+    ('label', 'QLabel[dom_tag="label"]'),
+    ('a', 'QLabel[dom_tag="a"]'),
+    ('option', 'QAbstractItemView'),
+    ('video', 'QVideoWidget'),
+    ('table_view', 'QTextBrowser'),
+)
+
+def _compile_css(css_string):
+    """Translates web-style CSS selectors and rules into valid Qt QSS."""
+    # Strip CSS comments so they never interfere with selector or tag matching
+    css_string = re.sub(r'/\*.*?\*/', '', css_string, flags=re.DOTALL)
+
+    blocks = re.findall(r'([^{]+)\{([^}]+)\}', css_string)
+    compiled_css = ""
+    text_properties = ('color', 'font-size', 'font-weight', 'font-family', 'qproperty-alignment', 'font-style')
+
+    for raw_selectors, raw_rules in blocks:
+        # 1. Translate selectors only (never touches property values)
+        selectors = raw_selectors.strip()
+        selectors = selectors.replace(":active", ":pressed")
+
+        # Convert .class selectors first so class names like .button stay safe
+        selectors = re.sub(r'(^|[\s,>+~])\.([a-zA-Z_][a-zA-Z0-9_-]*)', r'\1*[class~="\2"]', selectors)
+        selectors = re.sub(r'(?<!\d)\.([a-zA-Z_][a-zA-Z0-9_-]*)', r'[class~="\1"]', selectors)
+
+        # Map HTML tag names to Qt widgets without touching #ids, .classes, or hyphenated names
+        for html_tag, qt_widget in _CSS_TAG_MAP:
+            if '[' in qt_widget:
+                qt_base, qt_attr = qt_widget.split('[', 1)
+                qt_attr = '[' + qt_attr
+                selectors = re.sub(
+                    rf'(?<![.#\-\w"])\b{html_tag}\b(#[a-zA-Z_][a-zA-Z0-9_-]*)?(?![\-\w"])',
+                    lambda m, b=qt_base, a=qt_attr: f"{b}{m.group(1) or ''}{a}",
+                    selectors
+                )
+            else:
+                selectors = re.sub(
+                    rf'(?<![.#\-\w"])\b{html_tag}\b(?![\-\w"])',
+                    qt_widget,
+                    selectors
+                )
+
+        # 2. Translate rules only
+        rules = raw_rules.replace("font-color", "color")
+        rules = re.sub(r'text-align\s*:\s*center', "qproperty-alignment: 'AlignCenter'", rules)
+        rules = re.sub(r'text-align\s*:\s*right', "qproperty-alignment: 'AlignRight'", rules)
+        rules = re.sub(r'text-align\s*:\s*left', "qproperty-alignment: 'AlignLeft'", rules)
+        rules = re.sub(r'(?<!-)\bwidth\s*:', 'max-width:', rules)
+        rules = re.sub(r'(?<!-)\bheight\s*:', 'max-height:', rules)
+
+        # 3. Text Inheritance Compiler (propagates text styling down to child QLabels)
+        extracted_text_rules = []
+        for rule in rules.split(';'):
+            if ':' in rule:
+                prop = rule.split(':')[0].strip().lower()
+                if prop in text_properties:
+                    extracted_text_rules.append(rule.strip())
+
+        # Strip qproperty-alignment from containers that don't have an alignment property
+        parent_rules = rules
+        if 'qproperty-alignment' in parent_rules:
+            sel_list = [s.strip() for s in selectors.split(',') if s.strip()]
+            if sel_list and all(
+                re.match(r'^(QFrame|QWidget|QMainWindow|QPushButton)(?:[#:\[]|$)', re.split(r'[\s>+~]+', s)[-1])
+                for s in sel_list
+            ):
+                parent_rules = re.sub(r'qproperty-alignment\s*:[^;]+;?', '', parent_rules)
+
+        compiled_css += f"{selectors} {{ {parent_rules} }}\n"
+
+        if extracted_text_rules:
+            lbl_selectors = []
+            for sel in selectors.split(','):
+                s = sel.strip()
+                if s in ('QMainWindow', 'QWidget#central_widget'):
+                    if 'QLabel' not in lbl_selectors:
+                        lbl_selectors.append('QLabel')
+                else:
+                    lbl_selectors.append(f"{s} QLabel")
+            compiled_css += f"{', '.join(lbl_selectors)} {{ {'; '.join(extracted_text_rules)}; background: transparent; border: none; }}\n"
+
+    return compiled_css
 
 ####
 
@@ -408,6 +524,7 @@ class DOMStyle:
                     pass
                     
             _trigger_layout_update(self._element)
+            return
 
         # OVERFLOW SUPPORT
         if key == 'overflow':
@@ -528,6 +645,41 @@ class DOMStyle:
     def __call__(self, css_string):
         self._element.set_style(css_string)
 
+####
+
+# ========================================== #
+#          KEYBOARD EVENT NORMALIZER
+# ========================================== #
+_KEY_MAP = {
+    Qt.Key.Key_Return: 'Enter',
+    Qt.Key.Key_Enter: 'Enter',
+    Qt.Key.Key_Up: 'ArrowUp',
+    Qt.Key.Key_Down: 'ArrowDown',
+    Qt.Key.Key_Left: 'ArrowLeft',
+    Qt.Key.Key_Right: 'ArrowRight',
+    Qt.Key.Key_Escape: 'Escape',
+    Qt.Key.Key_Backspace: 'Backspace',
+    Qt.Key.Key_Delete: 'Delete',
+    Qt.Key.Key_Tab: 'Tab',
+    Qt.Key.Key_Space: ' ',
+}
+
+class _JSEvent:
+    def __init__(self, key, qt_event):
+        self.key = key
+        self._qt_event = qt_event
+        self._default_prevented = False
+
+    def preventDefault(self):
+        self._default_prevented = True
+        self._qt_event.accept()
+
+def _build_key_event(qt_event):
+    key_name = _KEY_MAP.get(qt_event.key(), qt_event.text())
+    return _JSEvent(key_name, qt_event)
+
+####
+
 # ========================================== #
 #           DOM ELEMENT WRAPPER
 # ========================================== #
@@ -535,6 +687,7 @@ class DOMElement:
     def __init__(self, tag, qt_widget):
         self.tag = tag
         self.raw = qt_widget
+        self.raw.setProperty("dom_tag", str(tag))
         self._id = ""
         self._children = []
         self._dom_style = DOMStyle(self)
@@ -619,8 +772,15 @@ class DOMElement:
         Mimics JavaScript's element.remove()
         Safely deletes the widget from the screen and clears it from memory.
         """
-        self.raw.setParent(None)
-        self.raw.deleteLater()
+        _responsive_registry.discard(self)
+
+        if self._id and _dom_registry.get(self._id) is self:
+            del _dom_registry[self._id]
+
+        if self.raw is not None:
+            self.raw.setParent(None)
+            self.raw.deleteLater()
+            self.raw = None
 
     @property
     def textContent(self):
@@ -638,6 +798,7 @@ class DOMElement:
                 self._secret_text_node = ce('text')
                 # Force it to be perfectly transparent so it blends into the div
                 self._secret_text_node.raw.setStyleSheet("background: transparent; border: none; margin: 0px; padding: 0px;")
+                self._secret_text_node.raw.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True) 
                 self.append(self._secret_text_node)
             
             # Update the existing secret text node
@@ -673,6 +834,7 @@ class DOMElement:
             if not hasattr(self, "_secret_text_node"):
                 self._secret_text_node = ce('text')
                 self._secret_text_node.raw.setStyleSheet("background: transparent; border: none; margin: 0px; padding: 0px;")
+                self._secret_text_node.raw.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
                 self.append(self._secret_text_node)
                 
             self._secret_text_node.innerHTML = str(value)
@@ -849,6 +1011,8 @@ class DOMElement:
             if event.button() == Qt.MouseButton.LeftButton:
                 if getattr(self, '_onclick_callback', None):
                     self._onclick_callback()
+                for cb in getattr(self, '_click_listeners', []):
+                    cb()
                     
             # Intercept Right Click (Context Menu)
             elif event.button() == Qt.MouseButton.RightButton:
@@ -929,9 +1093,45 @@ class DOMElement:
     @onchange.setter
     def onchange(self, callback_func):
         self._onchange = callback_func
-        # This Qt signal ONLY fires when the user releases the mouse
-        if hasattr(self.raw, 'sliderReleased'):
-            self.raw.sliderReleased.connect(lambda: callback_func(self.value))
+
+        # Connect the Qt signal only once so reassigning .onchange replaces the handler cleanly
+        if getattr(self, '_onchange_connected', False):
+            return
+        self._onchange_connected = True
+
+        def route_change(*_args):
+            cb = getattr(self, '_onchange', None)
+            if not cb:
+                return
+
+            val = self.checked if isinstance(self.raw, QCheckBox) else self.value
+
+            # Support 0-arg functions, 1-arg functions, bound methods, *args (like cl), and built-ins
+            try:
+                arg_count = cb.__code__.co_argcount
+                if hasattr(cb, '__self__'):
+                    arg_count -= 1
+                has_varargs = bool(cb.__code__.co_flags & 0x04)
+
+                if arg_count == 0 and not has_varargs:
+                    cb()
+                else:
+                    cb(val)
+            except AttributeError:
+                cb(val)
+
+        if isinstance(self.raw, QSlider):
+            # Fires once when the user releases the slider handle
+            self.raw.sliderReleased.connect(route_change)
+        elif isinstance(self.raw, QComboBox):
+            # Fires when the user picks a different dropdown option
+            self.raw.currentTextChanged.connect(route_change)
+        elif isinstance(self.raw, QCheckBox):
+            # Fires when the checkbox is checked or unchecked
+            self.raw.toggled.connect(route_change)
+        elif isinstance(self.raw, QLineEdit):
+            # Fires when the user finishes editing (Enter or focus leaves)
+            self.raw.editingFinished.connect(route_change)
 
     @property
     def onenter(self): return None
@@ -943,67 +1143,16 @@ class DOMElement:
             self.raw.returnPressed.connect(callback_func)
 
     def set_style(self, css_string):
-        css_string = css_string.replace("body", "QMainWindow, QWidget#central_widget")
-        css_string = css_string.replace("font-color", "color")
-
-        # Translate standard HTML text-align to Qt's native property
-        css_string = re.sub(r'text-align\s*:\s*center', "qproperty-alignment: 'AlignCenter'", css_string)
-        css_string = re.sub(r'text-align\s*:\s*right', "qproperty-alignment: 'AlignRight'", css_string)
-        css_string = re.sub(r'text-align\s*:\s*left', "qproperty-alignment: 'AlignLeft'", css_string)
-
-        # Translate HTML :active state to Qt's native :pressed state
-        css_string = css_string.replace(":active", ":pressed")
-        
-        css_string = re.sub(r'\bscroll_div\b', 'QScrollArea', css_string)
-        css_string = re.sub(r'\brow_div\b', 'QFrame', css_string)
-        css_string = re.sub(r'\bdiv\b', 'QFrame', css_string)
-        css_string = re.sub(r'\bbutton\b', 'QPushButton', css_string)
-        css_string = re.sub(r'\binput\b', 'QLineEdit', css_string)
-        css_string = re.sub(r'\btextarea\b', 'QPlainTextEdit', css_string)
-        css_string = re.sub(r'\bselect\b', 'QComboBox', css_string)
-        css_string = re.sub(r'\bdropdown\b', 'QComboBox', css_string)
-        css_string = re.sub(r'\bcheckbox\b', 'QCheckBox', css_string)
-        css_string = re.sub(r'\bslider\b', 'QSlider', css_string)
-        css_string = re.sub(r'\btext\b', 'QLabel', css_string)
-        css_string = re.sub(r'\bimg\b', 'QLabel', css_string)
-        css_string = re.sub(r'\bh1\b', 'QLabel', css_string)
-        css_string = re.sub(r'\bp\b', 'QLabel', css_string)
-        css_string = re.sub(r'\bspan\b', 'QLabel', css_string)
-        css_string = re.sub(r'\boption\b', 'QAbstractItemView', css_string)
-        css_string = re.sub(r'\bvideo\b', 'QVideoWidget', css_string)
-        css_string = re.sub(r'\btable_view\b', 'QTextBrowser', css_string)
-
-        css_string = re.sub(r'(?<!-)\bwidth\s*:', 'max-width:', css_string)
-        css_string = re.sub(r'(?<!-)\bheight\s*:', 'max-height:', css_string)
-
-        # First, make sure it has a valid target block (e.g., #dom_node_123 { ... })
+        # Ensure inline rules have a valid target block (e.g., QFrame#dom_node_123 { ... })
         if "{" not in css_string:
             obj_name = self.raw.objectName()
             if not obj_name:
                 obj_name = f"dom_node_{id(self.raw)}"
                 self.raw.setObjectName(obj_name)
-            css_string = f"#{obj_name} {{ {css_string} }}"
+            widget_cls = type(self.raw).__name__
+            css_string = f"{widget_cls}#{obj_name} {{ {css_string} }}"
 
-        # Run the Text Compiler on inline styles too!
-        blocks = re.findall(r'([^{]+)\{([^}]+)\}', css_string)
-        compiled_css = ""
-        text_properties = ('color', 'font-size', 'font-weight', 'font-family', 'qproperty-alignment', 'font-style')
-        
-        for selectors, rules in blocks:
-            compiled_css += f"{selectors} {{ {rules} }}\n"
-            extracted_text_rules = []
-            for rule in rules.split(';'):
-                if ':' in rule:
-                    prop = rule.split(':')[0].strip().lower()
-                    if prop in text_properties:
-                        extracted_text_rules.append(rule.strip())
-            
-            if extracted_text_rules:
-                lbl_selectors = [f"{sel.strip()} QLabel" for sel in selectors.split(',')]
-                compiled_css += f"{', '.join(lbl_selectors)} {{ {'; '.join(extracted_text_rules)}; background: transparent; border: none; }}\n"
-                
-        # Apply the compiled string
-        self.raw.setStyleSheet(compiled_css)
+        self.raw.setStyleSheet(_compile_css(css_string))
 
     def play(self):
         if self.tag == "video" and hasattr(self, "player"): self.player.play()
@@ -1032,58 +1181,60 @@ class DOMElement:
     def addEventListener(self, event_type, callback):
         """The Master Switchboard for Web Standard Events"""
         event_type = event_type.lower()
-        
+
         if event_type in ('click', 'leftclick'):
-            # Qt's .connect() automatically stacks, so this mimics JS
-            if hasattr(self.raw, "clicked"): 
+            if hasattr(self.raw, "clicked"):
                 self.raw.clicked.connect(lambda checked=False: callback())
-                
+            else:
+                if not hasattr(self, '_click_listeners'):
+                    self._click_listeners = []
+                self._click_listeners.append(callback)
+                self._install_mouse_router()
+
         elif event_type == 'input':
-            if hasattr(self.raw, 'textChanged'): 
+            if hasattr(self.raw, 'textChanged'):
                 self.raw.textChanged.connect(lambda val: callback(val))
             elif hasattr(self.raw, 'valueChanged'):
                 self.raw.valueChanged.connect(lambda val: callback(val))
-                
+
+        elif event_type == 'change':
+            self.onchange = callback
+
         elif event_type in ('mouseenter', 'mouseover'):
-            def custom_enter(event):
-                callback()
-                # Pass the event back to Qt so Tooltips and native styles still work!
-                type(self.raw).enterEvent(self.raw, event)
-            self.raw.enterEvent = custom_enter
-            
+            if not hasattr(self, '_enter_listeners'):
+                self._enter_listeners = []
+                def custom_enter(event):
+                    for cb in self._enter_listeners:
+                        cb()
+                    type(self.raw).enterEvent(self.raw, event)
+                self.raw.enterEvent = custom_enter
+            self._enter_listeners.append(callback)
+
         elif event_type in ('mouseleave', 'mouseout'):
-            def custom_leave(event):
-                callback()
-                # Pass the event back to Qt!
-                type(self.raw).leaveEvent(self.raw, event)
-            self.raw.leaveEvent = custom_leave
-            
+            if not hasattr(self, '_leave_listeners'):
+                self._leave_listeners = []
+                def custom_leave(event):
+                    for cb in self._leave_listeners:
+                        cb()
+                    type(self.raw).leaveEvent(self.raw, event)
+                self.raw.leaveEvent = custom_leave
+            self._leave_listeners.append(callback)
+
         elif event_type == 'keydown':
-            # ---
-            # We create a fake JS Event object so event.key works!
-            # ---
-            def key_interceptor(event):
-                key_name = event.text()
-                # Normalize the C++ Enter key so it matches JS standard 'Enter'
-                if event.key() == Qt.Key.Key_Return or event.key() == Qt.Key.Key_Enter:
-                    key_name = 'Enter'
-                    
-                # Build the fake JS object on the fly
-                class JSEvent: pass
-                js_evt = JSEvent()
-                js_evt.key = key_name
-                js_evt.preventDefault = lambda: event.accept()
-                
-                callback(js_evt)
-                
-                # IMPORTANT: Fire the original Qt event so inputs don't break when typing!
-                type(self.raw).keyPressEvent(self.raw, event) 
-                
-            self.raw.keyPressEvent = key_interceptor
-            
+            if not hasattr(self, '_keydown_listeners'):
+                self._keydown_listeners = []
+                def key_interceptor(event):
+                    js_evt = _build_key_event(event)
+                    for cb in self._keydown_listeners:
+                        cb(js_evt)
+                    if not js_evt._default_prevented:
+                        type(self.raw).keyPressEvent(self.raw, event)
+                self.raw.keyPressEvent = key_interceptor
+            self._keydown_listeners.append(callback)
+
         elif event_type in ('contextmenu', 'rightclick'):
             self.oncontextmenu = callback
-            
+
         elif event_type in ('auxclick', 'middleclick'):
             self.onauxclick = callback
 
@@ -1273,7 +1424,6 @@ def ba(child_elem, parent_elem=None):
                 r = (int(explicit_row) - 1) if explicit_row else grid._auto_row
                 c = (int(explicit_col) - 1) if explicit_col else grid._auto_col
                 
-                print(f"[Grid Auto-Flow] Placing {child_elem.tag} at Row: {r}, Col: {c}")
                 grid.addWidget(child_elem.raw, r, c)
                 
                 if not explicit_row and not explicit_col:
@@ -1291,70 +1441,14 @@ def ba(child_elem, parent_elem=None):
         _trigger_layout_update(child_elem)
 
 def set_theme(css_string):
-    global _pending_theme 
-    css_string = css_string.replace("body", "QMainWindow, QWidget#central_widget")
-    css_string = css_string.replace("font-color", "color")
+    global _pending_theme
+    compiled = _compile_css(css_string)
 
-    # Translate standard HTML text-align to Qt's native property
-    css_string = re.sub(r'text-align\s*:\s*center', "qproperty-alignment: 'AlignCenter'", css_string)
-    css_string = re.sub(r'text-align\s*:\s*right', "qproperty-alignment: 'AlignRight'", css_string)
-    css_string = re.sub(r'text-align\s*:\s*left', "qproperty-alignment: 'AlignLeft'", css_string)
-
-    # Translate HTML :active state to Qt's native :pressed state
-    css_string = css_string.replace(":active", ":pressed")
-    
-    css_string = re.sub(r'\bscroll_div\b', 'QScrollArea', css_string)
-    css_string = re.sub(r'\brow_div\b', 'QWidget', css_string) # <--- ADDED!
-    css_string = re.sub(r'\bdiv\b', 'QWidget', css_string)
-    css_string = re.sub(r'\bbutton\b', 'QPushButton', css_string)
-    css_string = re.sub(r'\binput\b', 'QLineEdit', css_string)
-    css_string = re.sub(r'\btextarea\b', 'QPlainTextEdit', css_string)
-    css_string = re.sub(r'\bselect\b', 'QComboBox', css_string)
-    css_string = re.sub(r'\bdropdown\b', 'QComboBox', css_string)
-    css_string = re.sub(r'\bcheckbox\b', 'QCheckBox', css_string)
-    css_string = re.sub(r'\bslider\b', 'QSlider', css_string)
-    css_string = re.sub(r'\btext\b', 'QLabel', css_string)
-    css_string = re.sub(r'\bimg\b', 'QLabel', css_string)
-    css_string = re.sub(r'\bh1\b', 'QLabel', css_string)
-    css_string = re.sub(r'\bp\b', 'QLabel', css_string)
-    css_string = re.sub(r'\bspan\b', 'QLabel', css_string)
-    css_string = re.sub(r'\boption\b', 'QAbstractItemView', css_string)
-    css_string = re.sub(r'\bvideo\b', 'QVideoWidget', css_string)
-    css_string = re.sub(r'\btable_view\b', 'QTextBrowser', css_string)
-
-    # The (?<!\d) ensures we don't accidentally ruin decimal numbers like "0.5"
-    css_string = re.sub(r'(?<!\d)\.([a-zA-Z_][a-zA-Z0-9_-]*)', r'*[class~="\1"]', css_string)
-    
-    css_string = re.sub(r'(?<!-)\bwidth\s*:', 'max-width:', css_string)
-    css_string = re.sub(r'(?<!-)\bheight\s*:', 'max-height:', css_string)
-
-    # ========================================== #
-    # CSS TEXT INHERITANCE COMPILER
-    # ========================================== #
-    blocks = re.findall(r'([^{]+)\{([^}]+)\}', css_string)
-    compiled_css = ""
-    
-    text_properties = ('color', 'font-size', 'font-weight', 'font-family', 'qproperty-alignment', 'font-style')
-    
-    for selectors, rules in blocks:
-        compiled_css += f"{selectors} {{ {rules} }}\n"
-        extracted_text_rules = []
-        for rule in rules.split(';'):
-            if ':' in rule:
-                prop = rule.split(':')[0].strip().lower()
-                if prop in text_properties:
-                    extracted_text_rules.append(rule.strip())
-        
-        if extracted_text_rules:
-            lbl_selectors = [f"{sel.strip()} QLabel" for sel in selectors.split(',')]
-            compiled_css += f"{', '.join(lbl_selectors)} {{ {'; '.join(extracted_text_rules)}; background: transparent; border: none; }}\n"
-            
-    css_string = compiled_css
-    # ========================================== #
-    
     app = QApplication.instance()
-    if app: app.setStyleSheet(css_string)
-    else: _pending_theme = css_string
+    if app:
+        app.setStyleSheet(compiled)
+    else:
+        _pending_theme = compiled
 
 set_global_style = set_theme
 
@@ -1374,6 +1468,8 @@ def init_window(title="App Window", width=420, height=500, icon_path=None):
         _pending_theme = None
     
     _root_window = QWidget()
+    _root_window.setObjectName("central_widget")
+    _root_window.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
     _root_window.setWindowTitle(title)
     _root_window.resize(width, height)
     
@@ -1386,8 +1482,15 @@ def init_window(title="App Window", width=420, height=500, icon_path=None):
     _main_layout.setSpacing(0)
     
     _main_container = ce("scroll_div")
-    # Strip the default 1px sunken border from Qt's scroll area
-    _main_container.raw.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+    # Strip the default 1px sunken border and keep the main scroll layers transparent
+    # so body { background-color: ...; } on #central_widget shines through cleanly.
+    _main_container.raw.setObjectName("main_scroll_area")
+    _main_container.raw.widget().setObjectName("main_scroll_content")
+    _main_container.raw.setStyleSheet(
+        "QScrollArea#main_scroll_area { border: none; background: transparent; }"
+        "QScrollArea#main_scroll_area > QWidget#qt_scrollarea_viewport { background: transparent; }"
+        "QScrollArea#main_scroll_area > QWidget#qt_scrollarea_viewport > QWidget#main_scroll_content { background: transparent; }"
+    )
     _main_layout.addWidget(_main_container.raw)
 
     # The Debounced Global Resize Broadcaster
@@ -1408,7 +1511,7 @@ def init_window(title="App Window", width=420, height=500, icon_path=None):
 
 # ===
 # GLOBAL WINDOW EVENTS
-# === #
+# === 
 class GlobalWindowTarget:
     """Mimics the browser's global 'window' object for game loops and global key captures."""
     def addEventListener(self, event_type, callback):
@@ -1417,21 +1520,20 @@ class GlobalWindowTarget:
             if _root_window is None:
                 print("Error: Call init_window() before adding window events.")
                 return
-                
-            def global_key_interceptor(event):
-                key_name = event.text()
-                if event.key() == Qt.Key.Key_Return or event.key() == Qt.Key.Key_Enter:
-                    key_name = 'Enter'
-                    
-                class JSEvent: pass
-                js_evt = JSEvent()
-                js_evt.key = key_name
-                js_evt.preventDefault = lambda: event.accept()
-                
-                callback(js_evt)
-                type(_root_window).keyPressEvent(_root_window, event)
-                
-            _root_window.keyPressEvent = global_key_interceptor
+
+            if not hasattr(_root_window, '_keydown_listeners'):
+                _root_window._keydown_listeners = []
+                def global_key_interceptor(event):
+                    js_evt = _build_key_event(event)
+                    for cb in _root_window._keydown_listeners:
+                        cb(js_evt)
+                    if not js_evt._default_prevented:
+                        type(_root_window).keyPressEvent(_root_window, event)
+                _root_window.keyPressEvent = global_key_interceptor
+
+            _root_window._keydown_listeners.append(callback)
+        else:
+            print(f"Warning: window event '{event_type}' is not yet mapped in PySide6DOM.")
 
 # Instantiate the global 'window' variable so students can use it instantly!
 window = GlobalWindowTarget()

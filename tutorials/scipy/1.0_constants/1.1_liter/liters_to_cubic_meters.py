@@ -21,7 +21,6 @@ result_container.style.flexDirection = 'column'
 ba(result_container)
 
 # Get the conversion factor (1 liter in m^3)
-print(constants.liter)  
 conversion_factor = ce('textarea')
 conversion_factor.value = f" conversion factor: {constants.liter}"
 conversion_factor.className = 'headline'
